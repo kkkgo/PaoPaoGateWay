@@ -51,9 +51,8 @@ pub async fn handle(
             }
             Ok(ka)
         }
-        "/sniffbox/traffic/sse" => {
-            traffic_sse(stream, cfg, shutdown).await?;
-            Ok(false)
+        "/sniffbox/traffic/view" | "/sniffbox/traffic/view/sse" => {
+            traffic_view(stream, req, cfg, ka, shutdown).await
         }
         "/sniffbox/nodes" => {
             nodes_get(stream, cfg, ka).await?;
@@ -736,26 +735,167 @@ async fn traffic_clear(stream: &mut TcpStream, cfg: &ServerConfig, ka: bool) -> 
     .await
 }
 
-async fn traffic_sse(
+fn traffic_range(path: &str) -> Result<&'static str, &'static str> {
+    let Some((_, query)) = path.split_once('?') else {
+        return Ok("all");
+    };
+    if query.is_empty() {
+        return Ok("all");
+    }
+    let mut range = None;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err("expected range=5m|15m|30m|1h|6h|12h|24h|all");
+        };
+        if pct_decode(key) != "range" || range.is_some() {
+            return Err("only one range parameter is supported");
+        }
+        range = Some(match pct_decode(value).as_str() {
+            "5m" => "5m",
+            "15m" => "15m",
+            "30m" => "30m",
+            "1h" => "1h",
+            "6h" => "6h",
+            "12h" => "12h",
+            "24h" => "24h",
+            "all" => "all",
+            _ => return Err("expected range=5m|15m|30m|1h|6h|12h|24h|all"),
+        });
+    }
+    Ok(range.unwrap_or("all"))
+}
+
+async fn traffic_view(
     stream: &mut TcpStream,
+    req: &ReqHead,
     cfg: &ServerConfig,
+    ka: bool,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+) -> io::Result<bool> {
+    if !req.method.eq_ignore_ascii_case("GET") {
+        respond::send(
+            stream,
+            405,
+            "Method Not Allowed",
+            &[JSON, ("Allow", "GET")],
+            br#"{"message":"use GET"}"#,
+            ka,
+        )
+        .await?;
+        return Ok(ka);
+    }
+    let range = match traffic_range(&req.path) {
+        Ok(range) => range,
+        Err(message) => {
+            let body = serde_json::json!({"message": message}).to_string();
+            respond::send(stream, 400, "Bad Request", &[JSON], body.as_bytes(), ka).await?;
+            return Ok(ka);
+        }
+    };
+    let Some(src) = cfg.traffic.as_ref() else {
+        respond::not_found(stream, ka).await?;
+        return Ok(ka);
+    };
+    let Some(snapshot) = traffic_snapshot(src, range).await else {
+        respond::send(
+            stream,
+            501,
+            "Not Implemented",
+            &[JSON],
+            br#"{"message":"range traffic statistics are unavailable"}"#,
+            ka,
+        )
+        .await?;
+        return Ok(ka);
+    };
+    if req.path_only().ends_with("/sse") {
+        traffic_view_sse(stream, src, range, snapshot, shutdown).await?;
+        Ok(false)
+    } else {
+        respond::send(
+            stream,
+            200,
+            "OK",
+            &[JSON, ("Cache-Control", "no-store")],
+            snapshot.as_bytes(),
+            ka,
+        )
+        .await?;
+        Ok(ka)
+    }
+}
+
+const TRAFFIC_VIEW_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn traffic_snapshot(
+    src: &Arc<dyn crate::traffic::TrafficSource>,
+    range: &'static str,
+) -> Option<Arc<String>> {
+    let src = Arc::clone(src);
+    tokio::task::spawn_blocking(move || src.view_json(range))
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn traffic_view_sse(
+    stream: &mut TcpStream,
+    src: &Arc<dyn crate::traffic::TrafficSource>,
+    range: &'static str,
+    initial: Arc<String>,
     shutdown: &tokio::sync::watch::Receiver<bool>,
 ) -> io::Result<()> {
-    let Some(src) = cfg.traffic.as_ref() else {
-        return respond::not_found(stream, false).await;
-    };
-    sse::write_headers(stream).await?;
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
-
     let mut sd = shutdown.clone();
-    loop {
-        tokio::select! {
-            _ = sd.changed() => { if *sd.borrow() { return Ok(()); } }
-            _ = tick.tick() => {
-                let snap = src.snapshot_json();
-                sse::event(stream, &snap).await?;
+    let stopped = async {
+        loop {
+            if *sd.borrow_and_update() || sd.changed().await.is_err() {
+                break;
             }
         }
+    };
+    let send = async {
+        tokio::time::timeout(TRAFFIC_VIEW_WRITE_TIMEOUT, async {
+            sse::write_headers(stream).await?;
+            sse::event(stream, &initial).await
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "traffic SSE write timed out"))??;
+        let mut last = initial;
+        let mut last_sent = tokio::time::Instant::now();
+        let period = src.poll_interval();
+        let heartbeat = src.heartbeat_interval();
+        let mut tick = tokio::time::interval_at(last_sent + period, period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let snapshot = traffic_snapshot(src, range).await.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "traffic view no longer available",
+                )
+            })?;
+            let changed = !Arc::ptr_eq(&last, &snapshot);
+            if changed || last_sent.elapsed() >= heartbeat {
+                tokio::time::timeout(TRAFFIC_VIEW_WRITE_TIMEOUT, async {
+                    if changed {
+                        sse::event(stream, &snapshot).await
+                    } else {
+                        sse::comment(stream, "ping").await
+                    }
+                })
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "traffic SSE write timed out")
+                })??;
+                last_sent = tokio::time::Instant::now();
+            }
+            last = snapshot;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = stopped => Ok(()),
+        result = send => result,
     }
 }
 
@@ -868,7 +1008,36 @@ async fn read_screen_async(dev: PathBuf) -> Option<String> {
 }
 #[cfg(test)]
 mod tests {
-    use super::{etag_of, if_none_match_hits, pct_decode, query_param, replay_from};
+    use super::{etag_of, if_none_match_hits, pct_decode, query_param, replay_from, traffic_range};
+
+    #[test]
+    fn traffic_range_is_bounded_and_unambiguous() {
+        assert_eq!(traffic_range("/sniffbox/traffic/view"), Ok("all"));
+        assert_eq!(traffic_range("/sniffbox/traffic/view?"), Ok("all"));
+        for range in ["5m", "15m", "30m", "1h", "6h", "12h", "24h", "all"] {
+            assert_eq!(
+                traffic_range(&format!("/sniffbox/traffic/view?range={range}")),
+                Ok(range)
+            );
+        }
+        assert_eq!(traffic_range("/x?range=%35m"), Ok("5m"));
+        for query in [
+            "range=",
+            "range=2h",
+            "range=300",
+            "range",
+            "range=5m&range=all",
+            "range=5m&%72ange=all",
+            "foo=all",
+            "range=5m&foo=1",
+            "range=%FF",
+            "range=5m&",
+            "range=5m+",
+            "range=%",
+        ] {
+            assert!(traffic_range(&format!("/x?{query}")).is_err(), "{query}");
+        }
+    }
 
     #[test]
     fn log_replay_start() {

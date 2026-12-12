@@ -54,7 +54,6 @@ pub const KEYS: &[Key] = &[
     k("splice_threshold", ""),
     k("tune_nic", ""),
     k("tune_rps", ""),
-    k("traffic_window_min", ""),
 ];
 
 const CF_PROXY_VALUES: [&str; 3] = ["yes", "no", "both"];

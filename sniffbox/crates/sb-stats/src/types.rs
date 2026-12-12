@@ -120,9 +120,6 @@ pub struct ConnRecord {
 
     pub last_drained_up: AtomicU64,
     pub last_drained_down: AtomicU64,
-
-    pub last_folded_up: AtomicU64,
-    pub last_folded_down: AtomicU64,
     pub started: Instant,
     pub last_seen_ms: AtomicU64,
 
@@ -139,7 +136,7 @@ pub struct ConnRecord {
     pub head: AtomicU64,
     pub head_len: AtomicU8,
 
-    pub agg_counted: AtomicBool,
+    pub counted: AtomicBool,
 
     pub socks_src_port: AtomicU16,
 }
@@ -162,8 +159,6 @@ impl ConnRecord {
             download: CachePadded::new(AtomicU64::new(0)),
             last_drained_up: AtomicU64::new(0),
             last_drained_down: AtomicU64::new(0),
-            last_folded_up: AtomicU64::new(0),
-            last_folded_down: AtomicU64::new(0),
             started: Instant::now(),
             last_seen_ms: AtomicU64::new(0),
             closed_ms: AtomicU64::new(0),
@@ -173,7 +168,7 @@ impl ConnRecord {
             kind: RecordKind::Normal,
             head: AtomicU64::new(0),
             head_len: AtomicU8::new(0),
-            agg_counted: AtomicBool::new(false),
+            counted: AtomicBool::new(false),
             socks_src_port: AtomicU16::new(0),
         }
     }
@@ -241,17 +236,9 @@ impl ConnRecord {
         )
     }
 
-    pub fn fold_delta(&self) -> (u64, u64) {
-        (
-            drain_one(&self.upload, &self.last_folded_up),
-            drain_one(&self.download, &self.last_folded_down),
-        )
-    }
-
     pub fn rebase_cursors(&self) {
         let _ = self.drain_delta();
-        let _ = self.fold_delta();
-        self.agg_counted.store(false, Ordering::Relaxed);
+        self.counted.store(false, Ordering::Relaxed);
     }
 }
 

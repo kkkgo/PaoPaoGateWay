@@ -297,7 +297,7 @@ pub fn mirror_direct_inbounds(
                 )
                 .with_inbound(InboundKind::Clash(label), transport),
             );
-            shared.conn_table.insert(Arc::clone(&r));
+            shared.track_record(Arc::clone(&r));
             if let Some(p) = &shared.pplog {
                 p.open(&r);
             }
@@ -305,7 +305,7 @@ pub fn mirror_direct_inbounds(
         });
 
         if shared.conn_table.get(rec.id).is_none() {
-            shared.conn_table.insert(Arc::clone(rec));
+            shared.track_record(Arc::clone(rec));
         }
         rec.upload.store(c.upload, Ordering::Relaxed);
         rec.download.store(c.download, Ordering::Relaxed);

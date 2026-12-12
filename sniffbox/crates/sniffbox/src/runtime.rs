@@ -8,16 +8,14 @@ use sb_dns::{FakeIpConfig, FakeIpPool};
 use sb_outbound::PoolCfg;
 use sb_sniff::{PeekBufPool, SniffNegCache};
 use sb_stats::{
-    AggTable, ConnId, ConnIdGen, ConnRecord, ConnTable, InboundKind, NodeDist, RecordKind,
-    TrafficCache,
+    ConnId, ConnIdGen, ConnRecord, ConnTable, InboundKind, NodeDist, RecordKind, TrafficCache,
+    TrafficHistory,
 };
 use sb_web::{AdminAcl, AdminHandle, TokenHandle, admin_handle, derive_secret, token_handle};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
-
-pub const TRAFFIC_DEMAND_WINDOW_MS: u64 = 30_000;
 
 pub struct AtomicRoute(AtomicU8);
 
@@ -78,7 +76,9 @@ pub struct SharedState {
 
     pub traffic: Arc<TrafficCache>,
 
-    pub agg: Arc<AggTable>,
+    stats_lock: parking_lot::RwLock<()>,
+
+    pub history: Option<Arc<TrafficHistory>>,
 
     pub pplog: Option<crate::pplog::PplogHandle>,
 
@@ -121,8 +121,6 @@ pub struct SharedState {
     pub clash_conns_cache: ArcSwapOption<String>,
 
     pub clash_conns_last_access: AtomicU64,
-
-    pub traffic_last_access: AtomicU64,
 
     pub cf_traffic: CfTraffic,
 }
@@ -176,7 +174,8 @@ impl SharedState {
             id_gen: ConnIdGen::new(),
             conn_table: ConnTable::new(),
             traffic: Arc::new(TrafficCache::new()),
-            agg: Arc::new(AggTable::new(agg_window(cfg))),
+            stats_lock: parking_lot::RwLock::new(()),
+            history: stats_enabled(cfg).then(|| Arc::new(TrafficHistory::new(stats_max_rec(cfg)))),
             pplog: None,
             peek_pool: Arc::new(PeekBufPool::with_defaults()),
             sniff_neg: Arc::new(SniffNegCache::default()),
@@ -198,27 +197,56 @@ impl SharedState {
             close_registry: DashMap::new(),
             clash_conns_cache: ArcSwapOption::empty(),
             clash_conns_last_access: AtomicU64::new(0),
-            traffic_last_access: AtomicU64::new(0),
             cf_traffic: CfTraffic::default(),
         }
     }
 
-    pub fn account_delta(&self, rec: &ConnRecord, down: u64, up: u64) {
+    fn account_delta(&self, rec: &ConnRecord, down: u64, up: u64) {
         self.traffic.add_totals(down, up);
         if rec.inbound == InboundKind::Cloudflared {
             self.cf_traffic.add(down, up);
         }
     }
 
-    pub fn clear_traffic_stats(&self) {
-        for rec in self.conn_table.snapshot() {
-            if rec.closed_ms.load(Ordering::Relaxed) == 0 {
-                rec.rebase_cursors();
+    pub fn track_record(&self, rec: Arc<ConnRecord>) -> ConnId {
+        let _guard = self.stats_lock.read();
+        self.conn_table.insert(rec)
+    }
+
+    pub fn settle_record(&self, rec: &ConnRecord) -> (u64, u64) {
+        let _guard = self.stats_lock.read();
+        self.settle_record_locked(rec)
+    }
+
+    fn settle_record_locked(&self, rec: &ConnRecord) -> (u64, u64) {
+        let (up, down) = rec.drain_delta();
+        if up != 0 || down != 0 {
+            self.account_delta(rec, down, up);
+            if let Some(history) = &self.history {
+                let first = !rec.counted.swap(true, Ordering::Relaxed);
+                history.fold(rec, up, down, first);
             }
         }
-        self.conn_table.remove_closed();
+        (up, down)
+    }
+
+    pub fn reap_finished_records(&self) {
+        let _guard = self.stats_lock.read();
+        for rec in self.conn_table.take_finished() {
+            self.settle_record_locked(&rec);
+        }
+    }
+
+    pub fn clear_traffic_stats(&self) {
+        let _guard = self.stats_lock.write();
+        for rec in self.conn_table.snapshot() {
+
+            rec.rebase_cursors();
+        }
         self.traffic.clear();
-        self.agg.clear();
+        if let Some(history) = &self.history {
+            history.clear();
+        }
     }
 
     pub fn splice_copy(&self) -> bool {
@@ -355,14 +383,11 @@ pub struct WebTraffic {
 }
 
 impl sb_web::TrafficSource for WebTraffic {
-    fn snapshot_json(&self) -> Arc<String> {
-
-        let now = sb_stats::now_epoch_ms();
-        let prev = self.shared.traffic_last_access.swap(now, Ordering::Relaxed);
-        if prev == 0 || now.saturating_sub(prev) > TRAFFIC_DEMAND_WINDOW_MS {
-            self.shared.agg.rebuild(self.shared.max_rec());
-        }
-        self.shared.agg.snapshot_json()
+    fn view_json(&self, range: &str) -> Option<Arc<String>> {
+        self.shared.history.as_ref()?.view_json(range)
+    }
+    fn poll_interval(&self) -> Duration {
+        Duration::from_millis(sb_stats::history::REFRESH_MS)
     }
     fn totals(&self) -> (u64, u64) {
         self.shared.traffic.totals()
@@ -1208,16 +1233,6 @@ fn stats_net_cleanday(cfg: &Config) -> u8 {
     cfg.stats.as_ref().map(|s| s.net_cleanday).unwrap_or(0)
 }
 
-fn agg_window(cfg: &Config) -> Duration {
-    let min = cfg
-        .stats
-        .as_ref()
-        .map(|s| s.traffic_window_min)
-        .unwrap_or(60)
-        .max(1);
-    Duration::from_secs(min as u64 * 60)
-}
-
 fn build_fakeip(cfg: &Config) -> Option<Arc<FakeIpPool>> {
     let dns = cfg.dns.as_ref().filter(|d| d.enabled)?;
     let max_entries = match dns.max_entries {
@@ -1891,7 +1906,6 @@ mod tests {
             enabled: true,
             max_rec: 123,
             net_cleanday: 7,
-            traffic_window_min: 30,
         });
         state.reload(&c);
         assert!(!state.proxy_allowed(ten));
@@ -1917,7 +1931,6 @@ mod tests {
             enabled: true,
             max_rec: 77,
             net_cleanday: 3,
-            traffic_window_min: 30,
         });
         c.acl = AclCfg {
             proxy_cidr: CidrAcl::parse("192.168.0.0/16").unwrap(),

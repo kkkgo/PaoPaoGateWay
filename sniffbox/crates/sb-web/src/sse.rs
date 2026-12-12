@@ -16,6 +16,13 @@ pub async fn write_headers<W: AsyncWrite + Unpin>(w: &mut W) -> io::Result<()> {
 }
 
 pub async fn event<W: AsyncWrite + Unpin>(w: &mut W, data: &str) -> io::Result<()> {
+
+    if !data.as_bytes().iter().any(|b| matches!(b, b'\r' | b'\n')) {
+        w.write_all(b"data: ").await?;
+        w.write_all(data.as_bytes()).await?;
+        w.write_all(b"\n\n").await?;
+        return w.flush().await;
+    }
     let mut buf = Vec::with_capacity(data.len() + 16);
 
     let normalized = data.replace("\r\n", "\n");

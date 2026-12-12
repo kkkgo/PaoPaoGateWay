@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::watch;
 
-const FLUSH_INTERVAL: Duration = Duration::from_secs(3);
+const FLUSH_INTERVAL: Duration = Duration::from_millis(sb_stats::history::REFRESH_MS);
 
 pub async fn run_housekeeping(shared: Arc<SharedState>, mut shutdown: watch::Receiver<bool>) {
     let mut clean_state = CleanState::default();
@@ -29,7 +29,17 @@ pub async fn run_housekeeping(shared: Arc<SharedState>, mut shutdown: watch::Rec
                     break;
                 }
             }
-            _ = ticker.tick() => flush_once(&shared, &mut clean_state),
+            _ = ticker.tick() => {
+                let shared = Arc::clone(&shared);
+                let previous = clean_state;
+                clean_state = tokio::task::spawn_blocking(move || {
+                    let mut state = previous;
+                    flush_once(&shared, &mut state);
+                    state
+                })
+                .await
+                .unwrap_or(previous);
+            }
         }
     }
     tracing::info!("housekeeping loop exited");
@@ -40,25 +50,14 @@ fn flush_once(shared: &SharedState, clean_state: &mut CleanState) {
     let net_cleanday = shared.net_cleanday();
     drain_local(shared);
 
-    let _ = shared.conn_table.sweep_recency(0);
+    reap_local(shared);
 
     maybe_clean(net_cleanday, clean_state, || daily_clean(shared));
 
     shared.sniff_neg.gc();
 
-    let demand = {
-        let last = shared.traffic_last_access.load(Ordering::Relaxed);
-        last != 0
-            && sb_stats::now_epoch_ms().saturating_sub(last)
-                <= crate::runtime::TRAFFIC_DEMAND_WINDOW_MS
-    };
-    if !shared.stats_enabled() {
-        return;
-    }
-    if demand {
-        shared.agg.rebuild(max_rec);
-    } else {
-        shared.agg.prune(max_rec);
+    if let Some(history) = &shared.history {
+        history.housekeep(max_rec);
     }
 }
 
@@ -71,12 +70,10 @@ fn daily_clean(shared: &SharedState) {
 fn drain_local(shared: &SharedState) {
     for rec in shared.conn_table.snapshot() {
 
-        let (du, dd) = rec.drain_delta();
+        let (du, dd) = shared.settle_record(&rec);
         if du != 0 || dd != 0 {
 
             shared.conn_table.touch(rec.id);
-
-            shared.account_delta(&rec, dd, du);
 
             if let Some(p) = &shared.pplog
                 && rec.closed_ms.load(Ordering::Relaxed) == 0
@@ -88,14 +85,11 @@ fn drain_local(shared: &SharedState) {
                 });
             }
         }
-
-        if shared.stats_enabled() {
-            let (fu, fd) = rec.fold_delta();
-            if fu != 0 || fd != 0 {
-                shared.agg.fold(&rec, fu, fd);
-            }
-        }
     }
+}
+
+fn reap_local(shared: &SharedState) {
+    shared.reap_finished_records();
 }
 
 #[cfg(test)]
@@ -150,15 +144,14 @@ mod tests {
             "closed records must be reclaimed even with net_rec off"
         );
         assert_eq!(shared.traffic.totals(), (50 * 200, 50 * 100));
-        assert_eq!(
-            shared.agg.len(),
-            0,
-            "net_rec off must not build time-window aggregate rows"
+        assert!(
+            shared.history.is_none(),
+            "net_rec off must not allocate traffic history"
         );
     }
 
     #[test]
-    fn net_rec_off_skips_the_aggregate_but_keeps_live_records() {
+    fn net_rec_off_skips_history_but_keeps_live_records() {
         let shared = shared_net_rec_off();
         let mut clean = CleanState::default();
         let r = rec_with_bytes(1, 7, 11);
@@ -166,18 +159,22 @@ mod tests {
         flush_once(&shared, &mut clean);
         assert_eq!(shared.conn_table.len(), 1, "active record stays");
         assert_eq!(shared.traffic.totals(), (11, 7));
-        assert_eq!(shared.agg.len(), 0);
+        assert!(shared.history.is_none());
     }
 
     #[test]
-    fn net_rec_on_still_folds_the_aggregate() {
+    fn net_rec_on_still_folds_history() {
         let shared = shared_net_rec_on();
         assert!(shared.stats_enabled());
         let mut clean = CleanState::default();
         let r = rec_with_bytes(1, 7, 11);
         shared.conn_table.insert(Arc::clone(&r));
         flush_once(&shared, &mut clean);
-        assert_eq!(shared.agg.len(), 1, "net_rec on must fold into agg");
+        assert_eq!(
+            history_rows(&shared).len(),
+            1,
+            "net_rec on must fold into history"
+        );
         assert_eq!(shared.traffic.totals(), (11, 7));
     }
 
@@ -253,9 +250,17 @@ mod tests {
             .collect()
     }
 
-    fn agg_rows(shared: &Arc<SharedState>) -> Vec<serde_json::Value> {
-        shared.agg.rebuild(shared.max_rec());
-        serde_json::from_str(&shared.agg.snapshot_json()).unwrap()
+    fn history_view(shared: &SharedState, range: &str) -> serde_json::Value {
+        let history = shared.history.as_ref().unwrap();
+        history.housekeep(shared.max_rec());
+        serde_json::from_str(&history.view_json(range).unwrap()).unwrap()
+    }
+
+    fn history_rows(shared: &SharedState) -> Vec<serde_json::Value> {
+        history_view(shared, "all")["rows"]
+            .as_array()
+            .unwrap()
+            .clone()
     }
 
     #[test]
@@ -277,7 +282,9 @@ mod tests {
         .clear();
         assert_eq!(shared.traffic.totals(), (0, 0));
         assert_eq!(active_ids(&shared), vec![live.id.0.to_string()]);
-        assert!(shared.conn_table.get(done.id).is_none());
+
+        assert!(shared.conn_table.get(done.id).is_some());
+        drop(done);
 
         live.add_up(5);
         live.add_down(7);
@@ -287,7 +294,7 @@ mod tests {
             (7, 5),
             "only post-clear bytes are counted"
         );
-        let rows = agg_rows(&shared);
+        let rows = history_rows(&shared);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["up"], 5);
         assert_eq!(rows[0]["down"], 7);
@@ -322,5 +329,115 @@ mod tests {
         flush_once(&shared, &mut clean);
         assert_eq!(shared.traffic.totals(), (40, 30));
         assert_eq!(active_ids(&shared), vec![owned.id.0.to_string()]);
+    }
+
+    fn history_totals(shared: &SharedState, range: &str) -> (u64, u64) {
+        let v = history_view(shared, range);
+        (
+            v["totals"]["down"].as_u64().unwrap(),
+            v["totals"]["up"].as_u64().unwrap(),
+        )
+    }
+
+    #[test]
+    fn reap_settles_tail_and_connections_created_after_flush_snapshot() {
+        let shared = shared_net_rec_on();
+        let rec = rec_with_bytes(1, 10, 20);
+        shared.conn_table.insert(Arc::clone(&rec));
+        drain_local(&shared);
+        rec.add_up(30);
+        rec.add_down(40);
+        shared.conn_table.close(rec.id);
+
+        let short = rec_with_bytes(2, 50, 60);
+        shared.conn_table.insert(Arc::clone(&short));
+        shared.conn_table.close(short.id);
+
+        reap_local(&shared);
+        assert_eq!(shared.conn_table.len(), 2);
+        drop(rec);
+        drop(short);
+        reap_local(&shared);
+
+        assert!(shared.conn_table.is_empty());
+        assert_eq!(shared.traffic.totals(), (120, 90));
+        assert_eq!(history_totals(&shared, "all"), (120, 90));
+        assert_eq!(history_totals(&shared, "5m"), (120, 90));
+        let rows = history_rows(&shared);
+        assert_eq!(rows[0]["up"], 90);
+        assert_eq!(rows[0]["down"], 120);
+        assert_eq!(rows[0]["conns"], 2);
+
+        drain_local(&shared);
+        reap_local(&shared);
+        assert_eq!(history_totals(&shared, "all"), (120, 90));
+    }
+
+    #[test]
+    fn disabled_recording_has_no_history_but_reap_accounts_tail() {
+        let shared = shared_net_rec_off();
+        assert!(shared.history.is_none());
+        let rec = rec_with_bytes(1, 10, 20);
+        shared.conn_table.insert(Arc::clone(&rec));
+        shared.conn_table.close(rec.id);
+        drop(rec);
+        reap_local(&shared);
+        assert_eq!(shared.traffic.totals(), (20, 10));
+        assert!(shared.history.is_none());
+        assert!(shared.conn_table.is_empty());
+    }
+
+    #[test]
+    fn clear_rebases_pending_closed_and_live_history_together() {
+        let shared = shared_net_rec_on();
+        let live = rec_with_bytes(1, 100, 200);
+        shared.conn_table.insert(Arc::clone(&live));
+        shared.settle_record(&live);
+        let before = shared.history.as_ref().unwrap().view_json("all").unwrap();
+        live.add_down(7);
+        let closed = rec_with_bytes(2, 50, 60);
+        shared.conn_table.insert(Arc::clone(&closed));
+        shared.conn_table.close(closed.id);
+        shared.clear_traffic_stats();
+
+        shared.settle_record(&closed);
+        assert_eq!(shared.traffic.totals(), (0, 0));
+        assert_eq!(history_totals(&shared, "all"), (0, 0));
+        let after = shared.history.as_ref().unwrap().view_json("all").unwrap();
+        assert!(!Arc::ptr_eq(&before, &after));
+        live.add_up(3);
+        live.add_down(5);
+        shared.settle_record(&live);
+        assert_eq!(shared.traffic.totals(), (5, 3));
+        assert_eq!(history_totals(&shared, "all"), (5, 3));
+        assert_eq!(history_totals(&shared, "24h"), (5, 3));
+    }
+
+    #[test]
+    fn concurrent_clear_and_settlement_cannot_resurrect_old_bytes() {
+        let shared = shared_net_rec_on();
+        let rec = rec_with_bytes(1, 0, 0);
+        shared.conn_table.insert(Arc::clone(&rec));
+        for _ in 0..100 {
+            rec.add_up(100);
+            rec.add_down(200);
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    shared.settle_record(&rec);
+                });
+                start.wait();
+                shared.clear_traffic_stats();
+            });
+            assert_eq!(shared.traffic.totals(), (0, 0));
+            assert_eq!(history_totals(&shared, "all"), (0, 0));
+            assert!(history_rows(&shared).is_empty());
+        }
+        rec.add_up(3);
+        rec.add_down(7);
+        shared.settle_record(&rec);
+        assert_eq!(shared.traffic.totals(), (7, 3));
+        assert_eq!(history_totals(&shared, "all"), (7, 3));
     }
 }

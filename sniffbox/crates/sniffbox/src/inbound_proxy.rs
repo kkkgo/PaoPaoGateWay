@@ -907,7 +907,7 @@ impl UdpAssocRecords {
         ) {
             r.set_head(payload);
         }
-        self.shared.conn_table.insert(Arc::clone(&r));
+        self.shared.track_record(Arc::clone(&r));
         if let Some(p) = &self.shared.pplog {
             p.open(&r);
         }
@@ -927,10 +927,7 @@ impl UdpAssocRecords {
     fn close(&self) {
         let g = self.inner.lock();
         for r in g.by_target.values() {
-            let (du, dd) = r.drain_delta();
-            if du != 0 || dd != 0 {
-                self.shared.traffic.add_totals(dd, du);
-            }
+            self.shared.settle_record(r);
             self.shared.conn_table.close(r.id);
             if let Some(p) = &self.shared.pplog {
                 p.close(r);

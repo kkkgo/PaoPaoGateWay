@@ -138,8 +138,6 @@ pub struct StatsCfg {
     pub enabled: bool,
     pub max_rec: usize,
     pub net_cleanday: u8,
-
-    pub traffic_window_min: u32,
 }
 impl Default for StatsCfg {
     fn default() -> Self {
@@ -147,7 +145,6 @@ impl Default for StatsCfg {
             enabled: true,
             max_rec: 5000,
             net_cleanday: 0,
-            traffic_window_min: 60,
         }
     }
 }
@@ -760,9 +757,6 @@ fn parse_stats(sec: Option<&Section>) -> Result<Option<StatsCfg>, ConfigErr> {
     }
     if let Some(v) = get(Some(s), "net_cleanday") {
         c.net_cleanday = parse_num("stats", "net_cleanday", v)?;
-    }
-    if let Some(v) = get(Some(s), "traffic_window_min") {
-        c.traffic_window_min = parse_num("stats", "traffic_window_min", v)?;
     }
     Ok(Some(c))
 }

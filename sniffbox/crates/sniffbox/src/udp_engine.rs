@@ -934,7 +934,7 @@ fn register_udp_record(
         )
         .with_inbound(inbound, Transport::Udp),
     );
-    shared.conn_table.insert(Arc::clone(&rec));
+    shared.track_record(Arc::clone(&rec));
     rec
 }
 

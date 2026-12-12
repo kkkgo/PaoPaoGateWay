@@ -69,7 +69,6 @@ fn build(p: &PpgwIni) -> Config {
         enabled: p.bool("net_rec").unwrap_or(false),
         max_rec: p.num("max_rec").unwrap_or(5000),
         net_cleanday: p.num("net_cleanday").unwrap_or(0),
-        traffic_window_min: p.num("traffic_window_min").unwrap_or(60),
     });
 
     let dns = Some(DnsCfg {

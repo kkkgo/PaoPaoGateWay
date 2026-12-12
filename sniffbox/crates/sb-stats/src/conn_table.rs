@@ -134,45 +134,20 @@ impl ConnTable {
         self.sweep_with_close_grace(stale_after, Duration::from_secs(5))
     }
 
-    pub fn sweep_recency(&self, max_closed: usize) -> usize {
-        let mut closed: Vec<(ConnId, u64)> = Vec::new();
-        let mut orphans: Vec<ConnId> = Vec::new();
-        for e in self.inner.iter() {
-            let r = e.value();
-            if r.closed_ms.load(Ordering::Relaxed) != 0 {
-                closed.push((*e.key(), r.last_seen_ms.load(Ordering::Relaxed)));
-            } else if Arc::strong_count(r) == 1 {
-                orphans.push(*e.key());
-            }
-        }
-        let mut removed = 0;
-        if closed.len() > max_closed {
-
-            if max_closed > 0 {
-                closed.select_nth_unstable_by_key(max_closed, |c| std::cmp::Reverse(c.1));
-            }
-            for (id, _) in &closed[max_closed..] {
-                self.inner.remove(id);
-                removed += 1;
-            }
-        }
-        for id in &orphans {
-            if self
-                .inner
-                .remove_if(id, |_, r| Arc::strong_count(r) == 1)
-                .is_some()
-            {
-                removed += 1;
+    pub fn take_finished(&self) -> Vec<Arc<ConnRecord>> {
+        let candidates: Vec<ConnId> = self
+            .inner
+            .iter()
+            .filter(|e| Arc::strong_count(e.value()) == 1)
+            .map(|e| *e.key())
+            .collect();
+        let mut removed = Vec::with_capacity(candidates.len());
+        for id in candidates {
+            if let Some((_, rec)) = self.inner.remove_if(&id, |_, r| Arc::strong_count(r) == 1) {
+                removed.push(rec);
             }
         }
         removed
-    }
-
-    pub fn remove_closed(&self) -> usize {
-        let before = self.inner.len();
-        self.inner
-            .retain(|_, r| r.closed_ms.load(Ordering::Relaxed) == 0);
-        before.saturating_sub(self.inner.len())
     }
 
     pub fn sweep_with_close_grace(&self, stale_after: Duration, closed_grace: Duration) -> usize {
@@ -278,24 +253,115 @@ mod tests {
         assert!(t.get(ConnId(1)).is_some());
     }
 
-    #[tokio::test]
-    async fn sweep_recency_drops_closed_keeps_active() {
+    #[test]
+    fn take_finished_drops_released_closed_and_keeps_owned_active() {
         let t = ConnTable::new();
         t.insert(rec(1));
         let live = rec(2);
         t.insert(Arc::clone(&live));
         t.close(ConnId(1));
-        let removed = t.sweep_recency(0);
-        assert_eq!(removed, 1);
-        assert!(
-            t.get(ConnId(1)).is_none(),
-            "closed record dropped (max_closed=0)"
-        );
+        assert_eq!(t.take_finished().len(), 1);
+        assert!(t.get(ConnId(1)).is_none());
         assert!(t.get(ConnId(2)).is_some(), "active record kept");
     }
 
     #[test]
-    fn sweep_recency_keeps_owned_idle_records_and_reaps_orphans() {
+    fn take_finished_returns_unsettled_tails_and_new_short_connections() {
+        let t = ConnTable::new();
+        let closing = rec(1);
+        let live = rec(2);
+        closing.add_up(100);
+        closing.add_down(200);
+        t.insert(Arc::clone(&closing));
+        t.insert(Arc::clone(&live));
+        for r in t.snapshot() {
+            let _ = r.drain_delta();
+        }
+
+        closing.add_up(3);
+        closing.add_down(7);
+        t.close(closing.id);
+        drop(closing);
+        let short = rec(3);
+        short.add_up(11);
+        short.add_down(13);
+        t.insert(Arc::clone(&short));
+        t.close(short.id);
+        drop(short);
+        let orphan = rec(4);
+        orphan.add_up(17);
+        orphan.add_down(19);
+        t.insert(orphan);
+
+        let mut removed = t.take_finished();
+        removed.sort_unstable_by_key(|r| r.id.0);
+        assert_eq!(
+            removed.iter().map(|r| r.id.0).collect::<Vec<_>>(),
+            vec![1, 3, 4]
+        );
+        for (r, expected) in removed.iter().zip([(3, 7), (11, 13), (17, 19)]) {
+            assert_eq!(r.drain_delta(), expected);
+            assert_eq!(r.drain_delta(), (0, 0), "final settlement is idempotent");
+            assert!(t.get(r.id).is_none(), "record was detached from the table");
+        }
+        assert_eq!(t.len(), 1);
+        assert!(
+            t.get(live.id).is_some(),
+            "owned live connection stays visible"
+        );
+        assert!(t.take_finished().is_empty());
+    }
+
+    #[test]
+    fn take_finished_waits_for_closed_writers_and_returns_their_final_bytes() {
+        let t = ConnTable::new();
+        let writer = rec(1);
+        writer.add_up(100);
+        writer.add_down(200);
+        t.insert(Arc::clone(&writer));
+        assert_eq!(writer.drain_delta(), (100, 200));
+        t.close(writer.id);
+
+        assert!(
+            t.take_finished().is_empty(),
+            "closed writer still owns record"
+        );
+        writer.add_up(3);
+        writer.add_down(7);
+        let temporary_snapshot = t.snapshot();
+        drop(writer);
+        assert!(
+            t.take_finished().is_empty(),
+            "snapshot conservatively postpones collection"
+        );
+        drop(temporary_snapshot);
+
+        let finished = t.take_finished();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].drain_delta(), (3, 7));
+        assert!(t.is_empty());
+        assert!(t.take_finished().is_empty());
+    }
+
+    #[test]
+    fn take_finished_returns_orphan_bytes_but_preserves_owned_active_record() {
+        let t = ConnTable::new();
+        let live = rec(1);
+        t.insert(Arc::clone(&live));
+        let orphan = rec(2);
+        orphan.add_up(11);
+        orphan.add_down(13);
+        t.insert(orphan);
+
+        let finished = t.take_finished();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].id, ConnId(2));
+        assert_eq!(finished[0].drain_delta(), (11, 13));
+        assert!(t.get(live.id).is_some());
+    }
+
+    #[test]
+    fn take_finished_keeps_owned_idle_records_and_reaps_orphans() {
         let t = ConnTable::new();
         let owned = rec(1);
         t.insert(Arc::clone(&owned));
@@ -303,7 +369,7 @@ mod tests {
         t.skew_ms.store(48 * 3_600_000, Ordering::Relaxed);
         assert!(t.now_ms() - owned.last_seen_ms.load(Ordering::Relaxed) > 86_400_000);
 
-        assert_eq!(t.sweep_recency(0), 1);
+        assert_eq!(t.take_finished().len(), 1);
         assert!(
             t.get(ConnId(1)).is_some(),
             "an idle record whose owner is alive must not be evicted"
@@ -311,7 +377,11 @@ mod tests {
         assert!(t.get(ConnId(2)).is_none(), "orphan must be reaped");
 
         drop(owned);
-        assert_eq!(t.sweep_recency(0), 1, "owner gone without close -> reaped");
+        assert_eq!(
+            t.take_finished().len(),
+            1,
+            "owner gone without close -> reaped"
+        );
         assert!(t.is_empty());
     }
 
@@ -320,39 +390,9 @@ mod tests {
         let t = ConnTable::new();
         t.insert(rec(1));
         let snap = t.snapshot();
-        assert_eq!(t.sweep_recency(0), 0);
+        assert!(t.take_finished().is_empty());
         drop(snap);
-        assert_eq!(t.sweep_recency(0), 1);
-    }
-
-    #[test]
-    fn sweep_recency_keeps_the_most_recent_closed() {
-        let t = ConnTable::new();
-        let mut owners = Vec::new();
-        for id in [4u64, 9, 1, 7, 10, 2, 8, 3, 6, 5] {
-            let r = rec(id);
-            t.insert(Arc::clone(&r));
-            t.close(ConnId(id));
-            r.last_seen_ms.store(id * 1000, Ordering::Relaxed);
-            owners.push(r);
-        }
-        assert_eq!(t.sweep_recency(3), 7);
-        let mut left: Vec<u64> = t.snapshot().iter().map(|r| r.id.0).collect();
-        left.sort_unstable();
-        assert_eq!(left, vec![8, 9, 10]);
-    }
-
-    #[test]
-    fn remove_closed_keeps_active() {
-        let t = ConnTable::new();
-        let a = rec(1);
-        let b = rec(2);
-        t.insert(Arc::clone(&a));
-        t.insert(Arc::clone(&b));
-        t.close(ConnId(2));
-        assert_eq!(t.remove_closed(), 1);
-        assert!(t.get(ConnId(1)).is_some());
-        assert!(t.get(ConnId(2)).is_none());
+        assert_eq!(t.take_finished().len(), 1);
     }
 
     #[tokio::test]

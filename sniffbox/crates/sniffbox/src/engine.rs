@@ -220,7 +220,7 @@ pub async fn serve_established(
     if matches!(sniffed.proto, SniffedProto::Unknown) && !peek.bytes().is_empty() {
         rec.set_head(peek.bytes());
     }
-    shared.conn_table.insert(Arc::clone(&rec));
+    shared.track_record(Arc::clone(&rec));
     if let Some(p) = &shared.pplog {
         p.open(&rec);
     }
@@ -253,10 +253,7 @@ pub async fn serve_established(
         shared.socks_src_index.remove(&sp);
     }
 
-    let (du, dd) = rec.drain_delta();
-    if du != 0 || dd != 0 {
-        shared.account_delta(&rec, dd, du);
-    }
+    shared.settle_record(&rec);
 
     shared.conn_table.close(rec.id);
     if let Some(p) = &shared.pplog {
